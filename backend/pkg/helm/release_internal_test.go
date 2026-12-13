@@ -54,6 +54,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/discovery"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -1744,4 +1745,56 @@ func TestUpgradeRelease_UnauthorizedUser_DoesNotFetchChart(t *testing.T) {
 	assert.Equal(t, failed, status.Status)
 	require.NotNil(t, status.Err)
 	assert.Equal(t, "insufficient privileges", *status.Err)
+}
+
+func TestReleaseListError(t *testing.T) {
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "helm-viewer",
+		errors.New("cannot list resource"))
+
+	tests := []struct {
+		name   string
+		err    error
+		status int
+		body   string
+	}{
+		{
+			name:   "a forbidden list is the user's cluster answering 403",
+			err:    forbidden,
+			status: http.StatusForbidden,
+			body:   "listing releases: forbidden",
+		},
+		{
+			name:   "forbidden stays 403 when Helm wraps the error",
+			err:    fmt.Errorf("list: failed to list: %w", forbidden),
+			status: http.StatusForbidden,
+			body:   "listing releases: forbidden",
+		},
+		{
+			name:   "any other failure is still a 500",
+			err:    errors.New("connection refused"),
+			status: http.StatusInternalServerError,
+			body:   "listing releases",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, message := releaseListError(tt.err)
+			assert.Equal(t, tt.status, status)
+			assert.Equal(t, tt.body, message)
+		})
+	}
+}
+
+func TestListReleaseRejectsAFilterThatIsNotARegularExpression(t *testing.T) {
+	handler := &Handler{}
+	req := httptest.NewRequest(http.MethodGet, "/clusters/minikube/helm/releases/list?filter=%5B", nil)
+	rr := httptest.NewRecorder()
+
+	// The filter is checked before the cluster is touched, so no client config
+	// is needed to reach the answer.
+	handler.ListRelease(nil, rr, req)
+
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "invalid filter")
 }

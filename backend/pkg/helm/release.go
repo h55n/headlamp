@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,7 @@ import (
 	"helm.sh/helm/v3/pkg/repo"
 	"helm.sh/helm/v3/pkg/storage/driver"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/yaml"
@@ -267,6 +269,19 @@ func (h *Handler) ListRelease(clientConfig clientcmd.ClientConfig, w http.Respon
 		return
 	}
 
+	// Helm reads the filter as a regular expression. A filter that does not
+	// parse is a mistake in the request, so answer it here, before anything
+	// reaches the cluster, instead of passing Helm's parse error on as a 500.
+	if req.Filter != nil && *req.Filter != "" {
+		if _, filterErr := regexp.Compile(*req.Filter); filterErr != nil {
+			logger.Log(logger.LevelInfo, map[string]string{logFieldRequest: "list_releases"},
+				filterErr, "parsing the release filter")
+			http.Error(w, "invalid filter: "+filterErr.Error(), http.StatusBadRequest)
+
+			return
+		}
+	}
+
 	namespace := ""
 	if req.Namespace != nil && *req.Namespace != "" {
 		namespace = *req.Namespace
@@ -283,9 +298,15 @@ func (h *Handler) ListRelease(clientConfig clientcmd.ClientConfig, w http.Respon
 
 	releases, err := getReleases(req, actionConfig)
 	if err != nil {
+		status, message := releaseListError(err)
 		logger.Log(logger.LevelError, map[string]string{logFieldRequest: "list_releases"},
 			err, "fetching releases")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+
+		if status == http.StatusInternalServerError {
+			http.Error(w, err.Error(), status)
+		} else {
+			http.Error(w, message, status)
+		}
 
 		return
 	}
@@ -336,6 +357,20 @@ func releaseExists(actionConfig *action.Configuration, name string) error {
 	_, err := actionConfig.Releases.Last(name)
 
 	return err
+}
+
+// releaseListError gives the HTTP status and message for an error from
+// getReleases. A missing permission is the user's cluster answering 403, not a
+// failure of the server, so it is passed on as 403 rather than a 500.
+func releaseListError(err error) (int, string) {
+	var statusErr *apierrors.StatusError
+
+	if apierrors.IsForbidden(err) ||
+		(errors.As(err, &statusErr) && statusErr.ErrStatus.Reason == metav1.StatusReasonForbidden) {
+		return http.StatusForbidden, "listing releases: forbidden"
+	}
+
+	return http.StatusInternalServerError, "listing releases"
 }
 
 // releaseLookupError gives the HTTP status and log message for an error from
